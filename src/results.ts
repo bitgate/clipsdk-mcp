@@ -26,6 +26,9 @@ const HINTS: Record<string, string> = {
   INPUT_CHANGED: "The file behind the link changed while ClipSDK was reading it. Pass the local file path (it gets uploaded) or try again once the link is stable.",
   NO_SPEECH: "ClipSDK picks moments from what people say, and it heard no speech in this video.",
   INSUFFICIENT_CREDIT: `The video costs more than the account's credit. Top up at ${BILLING_PAGE}, then call create_clips again.`,
+  PAYMENT_REQUIRED: `This needs a paid account. Top up at ${BILLING_PAGE}, then call the tool again.`,
+  JOB_NOT_SUCCEEDED: "That job hasn't finished yet. Call get_job with its job_id until it succeeds, then try again.",
+  EDIT_IN_PROGRESS: "The clip is still rendering an earlier edit. Call get_job with its job_id and rank to wait for it, then edit again.",
   TIMEOUT: "The video took longer than its processing limit; the message says how far it got and what to change.",
   JOB_EXPIRED: `The job ran past its 12 h limit on ClipSDK's side. ${RETRY}`,
   INTERNAL: `This failed on ClipSDK's side. ${RETRY}`,
@@ -43,10 +46,13 @@ const SERVER_HINT = "This failed on ClipSDK's side. Try again; if it keeps faili
 
 function hintFor(error: ApiError): string | undefined {
   if (error.code === "NOT_FOUND") {
-    return error.endpoint.startsWith("/v1/jobs/") ? "No job with that id for this API key: a job is only visible to the key that created it." : undefined;
+    if (!error.endpoint.startsWith("/v1/jobs/")) return undefined;
+    if (error.message === "unknown clip") return "No clip with that rank in this job: take the rank from create_clips or get_job.";
+    return error.message === "unknown job" ? "No job with that id on this account: a job is visible to every key of the account that made it." : undefined;
   }
   if (error.status === 429) {
     const wait = error.retryAfterS === undefined ? "" : ` Try again in ${waitText(error.retryAfterS)}.`;
+    if (error.endpoint.endsWith("/edit")) return `Clip edits are capped at 20 per clip and 100 per account a day.${wait}`;
     return `That's an account limit: 3 jobs running at once, 200 jobs and 20 GB of uploads per UTC day, and a cap on failed jobs.${wait} A job that's running can be awaited with get_job.`;
   }
   return HINTS[error.code] ?? (error.status >= 500 ? SERVER_HINT : undefined);
@@ -122,7 +128,45 @@ function clipEntry(clip: Clip, number: number, files: SavedFile[] | undefined): 
     poster: at("poster"),
     srt: at("srt"),
     vtt: at("vtt"),
+    edit: clip.edit ?? undefined,
   };
+}
+
+export function editedResult(job: Job, clip: Clip, saved: SavedJob | undefined, ctx: ToolContext): CallToolResult {
+  const name = `Clip ${clip.rank}${clip.edit?.revision ? ` (edit ${clip.edit.revision})` : ""}`;
+  const files = saved?.folder ? saved.files : undefined;
+  const failed = files?.filter((file) => file.error) ?? [];
+  const video = files?.find((file) => file.kind === "video" && file.path)?.path;
+
+  let summary = `${name} is ready, not downloaded. Its links below work for 7 days and need no key.`;
+  if (saved && !saved.folder) summary = `${name} is ready, but it couldn't be saved here (${firstLine(saved.error ?? "nothing was saved")}). Its links below work for 7 days.`;
+  if (files) summary = `${name} is ready and saved in ${saved?.folder}${video ? `: ${video}` : ""}${failed.length > 0 ? `. ${failed.length} file(s) failed to download, see errors.` : "."}`;
+
+  return textResult(summary, {
+    status: "succeeded",
+    job_id: job.id,
+    folder: saved?.folder,
+    save_error: saved && !saved.folder ? saved.error : undefined,
+    errors: failed.length > 0 ? failed.map(({ kind, url, error }) => ({ file: kind, url, error })) : undefined,
+    clip: clipEntry(clip, clip.rank, files),
+    elapsed_s: elapsedSeconds(ctx),
+  });
+}
+
+export function editRenderingResult(job: Job, clip: Clip, ctx: ToolContext): CallToolResult {
+  return textResult(
+    `Clip ${clip.rank} of job ${job.id} is still rendering its edit. Call get_job with job_id "${job.id}" and rank ${clip.rank} to keep waiting; it saves the new version when it's done. Calling edit_clip again would start another edit.`,
+    { status: "rendering", job_id: job.id, rank: clip.rank, edit: clip.edit ?? undefined, elapsed_s: elapsedSeconds(ctx) },
+  );
+}
+
+export function editFailedResult(job: Job, clip: Clip): CallToolResult {
+  const error = clip.edit?.error ?? { code: "INTERNAL", message: "no details" };
+  return textResult(
+    `The last edit of clip ${clip.rank} failed: ${error.code}: ${error.message}. The clip keeps its previous files, and edit_clip can try again.`,
+    { status: "failed", job_id: job.id, rank: clip.rank, edit: clip.edit ?? undefined },
+    true,
+  );
 }
 
 export function runningResult(job: Job, ctx: ToolContext): CallToolResult {

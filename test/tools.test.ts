@@ -38,6 +38,8 @@ interface Outcome {
     errors?: { clip: number; file: string; url: string; error: string }[];
     hint?: string;
     video_url?: string;
+    rank?: number;
+    clip?: ClipEntry & { edit?: unknown };
   };
 }
 
@@ -102,25 +104,27 @@ const holdPuts = () => {
   return () => release();
 };
 
-it("lists its three tools", async () => {
+it("lists its tools", async () => {
   const { tools } = await (await connect()).listTools();
 
-  expect(tools.map((tool) => tool.name)).toEqual(["create_clips", "get_job", "upload_file"]);
-  expect(Object.keys(tools[0]!.inputSchema.properties ?? {})).toEqual([
-    "video",
-    "clips",
-    "min_seconds",
-    "max_seconds",
-    "aspect",
-    "reframe",
-    "captions",
-    "language",
-    "prompt",
-    "webhook_url",
-    "save",
-  ]);
+  expect(tools.map((tool) => tool.name)).toEqual(["create_clips", "get_job", "upload_file", "more_clips", "get_clip_words", "edit_clip"]);
+  const options = ["clips", "min_seconds", "max_seconds", "aspect", "reframe", "captions", "hook", "bleep", "language", "prompt", "webhook_url", "save"];
+  expect(Object.keys(tools[0]!.inputSchema.properties ?? {})).toEqual(["video", ...options]);
   expect(tools[0]!.inputSchema.required).toEqual(["video"]);
   expect(tools[0]!.description).toContain("$0.03 per source minute");
+
+  const create = tools[0]!.inputSchema.properties as Record<string, { maximum?: number; enum?: string[] }>;
+  expect([create.clips?.maximum, create.min_seconds?.maximum, create.max_seconds?.maximum]).toEqual([50, 180, 180]);
+  expect(create.captions?.enum).toEqual(["bold", "karaoke", "minimal", "punch", "boxed", "neon", "clean", "flash", "none"]);
+  expect(create.hook?.enum).toEqual(["off", "classic", "outline", "sticky", "banner", "pill"]);
+
+  const [more, words, edit] = tools.slice(3);
+  expect(Object.keys(more!.inputSchema.properties ?? {})).toEqual(["job_id", ...options]);
+  expect(more!.inputSchema.required).toEqual(["job_id"]);
+  expect(words!.inputSchema.required).toEqual(["job_id", "rank"]);
+  expect(words!.annotations?.readOnlyHint).toBe(true);
+  expect(edit!.inputSchema.required).toEqual(["job_id", "rank"]);
+  expect(Object.keys(edit!.inputSchema.properties ?? {})).toEqual(["job_id", "rank", "trim", "aspect", "reframe", "captions", "keyword_color", "pop_in", "hook", "hook_text", "bleep", "words", "save"]);
 });
 
 describe("create_clips", () => {
@@ -176,7 +180,7 @@ describe("create_clips", () => {
     const cases: [Record<string, number>, string][] = [
       [{ min_seconds: 60 }, "max_seconds must be at least min_seconds + 5: pass max_seconds 65 or more (it defaults to 60)."],
       [{ min_seconds: 30, max_seconds: 32 }, "max_seconds must be at least min_seconds + 5: pass max_seconds 35 or more."],
-      [{ min_seconds: 88, max_seconds: 90 }, "min_seconds can be at most 85"],
+      [{ min_seconds: 178, max_seconds: 180 }, "min_seconds can be at most 175"],
     ];
     for (const [lengths, message] of cases) {
       const outcome = await call(client, "create_clips", { video: "talk.mp4", ...lengths });
@@ -194,6 +198,17 @@ describe("create_clips", () => {
       expect(outcome.text, webhook_url).toMatch(/^webhook_url must/);
     }
     expect(api.requests).toEqual([]);
+  });
+
+  it("sends the caption look, the title's look and bleeps as the API's fields", async () => {
+    const client = await connect();
+    await call(client, "create_clips", { video: LINK, clips: 40, max_seconds: 180, captions: "neon", hook: "pill", bleep: true, save: false });
+    await call(client, "create_clips", { video: LINK, hook: "off", save: false });
+
+    expect(api.created.map((job) => job.body)).toEqual([
+      { video_url: LINK, clips: 40, max_seconds: 180, captions: "neon", hook: { template: "pill" }, bleep: true },
+      { video_url: LINK, hook: false },
+    ]);
   });
 
   it("returns the links without downloading when save is false", async () => {
@@ -214,6 +229,134 @@ describe("create_clips", () => {
     expect(outcome.text).toMatch(/^Done, but ClipSDK found no moments/);
     expect(outcome.json.clips).toEqual([]);
     await expect(readdir(output())).rejects.toThrow(/ENOENT/);
+  });
+});
+
+describe("more_clips", () => {
+  it("clips an earlier job's video again, into a folder named after that video", async () => {
+    const client = await connect();
+    const first = await call(client, "create_clips", { video: LINK });
+    const more = await call(client, "more_clips", { job_id: first.json.job_id, clips: 3, captions: "boxed", hook: "banner" });
+
+    expect(api.created[1]?.body).toEqual({ from_job: first.json.job_id, clips: 3, captions: "boxed", hook: { template: "banner" } });
+    expect(more.json.status).toBe("succeeded");
+    expect(more.json.folder).toBe(output("podcast-2"));
+  });
+
+  it("checks its options before starting anything, and passes on why the API turned it down", async () => {
+    const client = await connect();
+    const earlier = "job_aaaaaaaaaaaaaaaaaaaa";
+    const short = await call(client, "more_clips", { job_id: earlier, min_seconds: 60 });
+    expect(short.text).toContain("max_seconds must be at least min_seconds + 5");
+    expect(api.requests).toEqual([]);
+
+    api.scenario.createError = { status: 409, body: { error: { code: "JOB_NOT_SUCCEEDED", message: "that job hasn't succeeded yet" } }, headers: { "retry-after": "30" } };
+    const running = await call(client, "more_clips", { job_id: earlier });
+    expect(running.isError).toBe(true);
+    expect(running.text).toContain("Call get_job with its job_id until it succeeds, then try again.");
+    expect(api.requests).toEqual(["POST /v1/clips"]);
+  });
+});
+
+describe("get_clip_words", () => {
+  it("returns a clip's words with their times, and explains a rank the job doesn't have", async () => {
+    const client = await connect();
+    const job = await new ClipSdk(api.baseUrl, GOOD_KEY).createClips({ video_url: LINK }, context().signal);
+
+    const words = await call(client, "get_clip_words", { job_id: job.id, rank: 2 });
+    expect(words.text).toMatch(/^Clip 2 has 2 words over its 30 s/);
+    expect(words.json).toMatchObject({ job_id: job.id, rank: 2, segment_s: 30, words: [{ text: "so", start_s: 0.2, end_s: 0.4 }, { text: "pricing", start_s: 0.5, end_s: 1.1 }] });
+
+    const missing = await call(client, "get_clip_words", { job_id: job.id, rank: 9 });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain("No clip with that rank in this job");
+  });
+});
+
+describe("edit_clip", () => {
+  it("sends the changes as the API's edit, waits for it and saves the new version in a folder of its own", async () => {
+    const client = await connect();
+    const job = await call(client, "create_clips", { video: LINK });
+    const jobId = job.json.job_id!;
+    const folder = output("podcast-clip1-v1");
+
+    const edited = await call(client, "edit_clip", {
+      job_id: jobId,
+      rank: 1,
+      trim: { start_s: 2, end_s: 20 },
+      reframe: "none",
+      captions: "neon",
+      keyword_color: "#FACC15",
+      hook_text: "Big news",
+      bleep: true,
+    });
+
+    expect(api.edits).toEqual([
+      { job: jobId, rank: 1, body: { trim: { start_s: 2, end_s: 20 }, reframe: "none", captions: { preset: "neon", keyword_color: "#FACC15" }, hook: { text: "Big news" }, bleep: true } },
+    ]);
+    expect(edited.isError).toBe(false);
+    expect(edited.text).toMatch(new RegExp(`^Clip 1 \\(edit 1\\) is ready and saved in ${folder}: ${path.join(folder, `${BEST}.mp4`)}\\.`.replaceAll("/", "\\/")));
+    expect(edited.json.folder).toBe(folder);
+    expect(edited.json.clip).toMatchObject({ rank: 1, video: path.join(folder, `${BEST}.mp4`), edit: { status: "idle", revision: 1, edits_left: 19 } });
+    expect(await readFile(path.join(folder, `${BEST}.mp4`), "utf8")).toBe(`bytes of /f/out/${jobId}/0/r1/video.mp4`);
+
+    // The whole job is read again after an edit, so it comes back with the new version's links
+    const whole = await call(client, "get_job", { job_id: jobId, save: false });
+    expect(whole.json.clips?.[0]?.video).toBe(`${api.baseUrl}/f/out/${jobId}/0/r1/video.mp4?s=sig0`);
+  });
+
+  it("hands back the job and rank while the edit renders, and get_job saves it once it lands", async () => {
+    api.scenario.editPolls = 1;
+    const client = await connect({ CLIPSDK_WAIT_S: "0" });
+    const job = await new ClipSdk(api.baseUrl, GOOD_KEY).createClips({ video_url: LINK }, context().signal);
+    const folder = output(`clips-${job.id.slice(-6)}-clip2-v1`);
+
+    const rendering = await call(client, "edit_clip", { job_id: job.id, rank: 2, captions: "none", hook: "off" });
+    expect(rendering.isError).toBe(false);
+    expect(rendering.json.status).toBe("rendering");
+    expect(rendering.text).toContain(`Call get_job with job_id "${job.id}" and rank 2 to keep waiting`);
+    expect(api.edits[0]?.body).toEqual({ captions: false, hook: false });
+
+    const done = await call(client, "get_job", { job_id: job.id, rank: 2 });
+    expect(done.json.folder).toBe(folder);
+    expect(done.json.clip?.video).toBe(path.join(folder, "02-moment-2.mp4"));
+    expect(api.edits).toHaveLength(1);
+  });
+
+  it("refuses an edit with nothing to change, and never sends one twice", async () => {
+    api.scenario.editPolls = 5;
+    const client = await connect({ CLIPSDK_WAIT_S: "0" });
+    const job = await new ClipSdk(api.baseUrl, GOOD_KEY).createClips({ video_url: LINK }, context().signal);
+    const edits = () => api.requests.filter((request) => request.endsWith("/edit"));
+
+    const empty = await call(client, "edit_clip", { job_id: job.id, rank: 1 });
+    expect(empty.isError).toBe(true);
+    expect(empty.text).toMatch(/^Pass at least one change: trim, aspect/);
+    expect(edits()).toEqual([]);
+
+    await call(client, "edit_clip", { job_id: job.id, rank: 1, aspect: "1:1" });
+    const busy = await call(client, "edit_clip", { job_id: job.id, rank: 1, aspect: "4:5" });
+    expect(busy.text).toContain("HTTP 409 EDIT_IN_PROGRESS: this clip is already being edited");
+    expect(busy.text).toContain("Call get_job with its job_id and rank to wait for it");
+
+    api.scenario.editError = { status: 503, body: { error: { code: "INTERNAL", message: "upstream unavailable" } } };
+    expect((await call(client, "edit_clip", { job_id: job.id, rank: 2, aspect: "1:1" })).isError).toBe(true);
+
+    api.scenario.editError = { status: 429, body: { error: { code: "RATE_LIMITED", message: "this account made 100 clip edits today" } }, headers: { "retry-after": "3600" } };
+    const capped = await call(client, "edit_clip", { job_id: job.id, rank: 2, aspect: "1:1" });
+    expect(capped.text).toContain("Clip edits are capped at 20 per clip and 100 per account a day. Try again in 60 min.");
+    expect(edits()).toHaveLength(4);
+  });
+
+  it("says why an edit failed, and saves nothing", async () => {
+    api.scenario.failEdit = { code: "RENDER_FAILED", message: "the render broke" };
+    const client = await connect();
+    const job = await new ClipSdk(api.baseUrl, GOOD_KEY).createClips({ video_url: LINK }, context().signal);
+
+    const failed = await call(client, "edit_clip", { job_id: job.id, rank: 1, bleep: true });
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toMatch(/^The last edit of clip 1 failed: RENDER_FAILED: the render broke\. The clip keeps its previous files/);
+    expect(api.downloads).toEqual([]);
   });
 });
 
@@ -467,12 +610,25 @@ describe("errors", () => {
     expect(api.requests.filter((request) => request === "POST /v1/clips")).toHaveLength(1);
   });
 
-  it("refuses a job with more than 20 clips without downloading any", async () => {
-    api.scenario.clips = 21;
+  it("says where to top up when the clips need a paid account", async () => {
+    api.scenario.createError = {
+      status: 402,
+      body: { error: { code: "PAYMENT_REQUIRED", message: "Up to 50 clips and clips up to 3 minutes need a paid account, top up at https://clipsdk.com/dashboard/billing" } },
+    };
+    const outcome = await call(await connect(), "create_clips", { video: LINK, clips: 40 });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain("HTTP 402 PAYMENT_REQUIRED");
+    expect(outcome.text).toContain("Top up at https://clipsdk.com/dashboard/billing, then call the tool again.");
+    expect(api.requests).toEqual(["POST /v1/clips"]);
+  });
+
+  it("refuses a job with more than 50 clips without downloading any", async () => {
+    api.scenario.clips = 51;
     const outcome = await call(await connect(), "create_clips", { video: LINK });
 
     expect(outcome.isError).toBe(true);
-    expect(outcome.text).toContain("lists 21 clips, and clipsdk-mcp saves at most 20");
+    expect(outcome.text).toContain("lists 51 clips, and clipsdk-mcp saves at most 50");
     expect(api.downloads).toEqual([]);
   });
 

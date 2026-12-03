@@ -308,20 +308,20 @@ describe("job answers", () => {
 
     expect(job.result).toEqual({
       source: null,
-      clips: [{ rank: 1, score: null, title: "", reason: "", start_s: null, end_s: null, duration_s: null, transcript: "", post_caption: "", video: "https://example.com/f/a.mp4", poster: null, srt: null, vtt: null }],
+      clips: [{ rank: 1, score: null, title: "", reason: "", start_s: null, end_s: null, duration_s: null, transcript: "", post_caption: "", video: "https://example.com/f/a.mp4", poster: null, srt: null, vtt: null, edit: null }],
     });
   });
 
-  it("refuse a job with more than 20 clips, without blaming clipsdk", async () => {
+  it("refuse a job with more than 50 clips, without blaming clipsdk", async () => {
     const sdk = new ClipSdk(await listen(), KEY);
-    answers.push(answer({ result: clips(20) }), answer({ result: clips(21) }));
+    answers.push(answer({ result: clips(50) }), answer({ result: clips(51) }));
 
     await expect(sdk.getJob("job_1", 0, signal())).resolves.toMatchObject({ status: "succeeded" });
     const error = await failure(sdk.getJob("job_1", 0, signal()));
 
     expect(error).toMatchObject({ code: "TOO_MANY_CLIPS" });
     expect(textOf(error)).toBe(
-      "clipsdk-mcp refused ClipSDK's answer (TOO_MANY_CLIPS): the job lists 21 clips, and clipsdk-mcp saves at most 20\nGet this job from the ClipSDK API directly for all of its links.",
+      "clipsdk-mcp refused ClipSDK's answer (TOO_MANY_CLIPS): the job lists 51 clips, and clipsdk-mcp saves at most 50\nGet this job from the ClipSDK API directly for all of its links.",
     );
   });
 });

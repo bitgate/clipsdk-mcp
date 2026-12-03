@@ -3,12 +3,12 @@ name: clipsdk
 description: Cut a long talking video (podcast, interview, webinar, talk, stream VOD) into its best short clips with burned-in captions, using the ClipSDK MCP tools. Use when the user asks for clips, shorts, reels, TikToks or highlights from a video file, a video link (YouTube, TikTok, Twitch and more), or a direct link to a video file.
 license: MIT
 compatibility: Needs the ClipSDK MCP server, hosted (https://mcp.clipsdk.com/mcp with the key as a Bearer header) or local (npx -y github:bitgate/clipsdk-mcp, Node 20+, CLIPSDK_KEY set). Without it, falls back to the ClipSDK HTTP API.
-allowed-tools: mcp__clipsdk__create_clips mcp__clipsdk__get_job mcp__clipsdk__upload_file mcp__clipsdk__create_upload
+allowed-tools: mcp__clipsdk__create_clips mcp__clipsdk__get_job mcp__clipsdk__upload_file mcp__clipsdk__create_upload mcp__clipsdk__more_clips mcp__clipsdk__get_clip_words mcp__clipsdk__edit_clip
 ---
 
 # ClipSDK
 
-Turn one long video into ranked short clips with the `clipsdk` MCP tools: `create_clips`, `get_job`, and `upload_file` (local server) or `create_upload` (hosted server). Use them instead of cutting clips with local ffmpeg or whisper.
+Turn one long video into ranked short clips with the `clipsdk` MCP tools: `create_clips`, `get_job`, and `upload_file` (local server) or `create_upload` (hosted server). `edit_clip`, `get_clip_words` and `more_clips` change a clip or make more from the same video. Use them instead of cutting clips with local ffmpeg or whisper.
 
 ## Steps
 
@@ -17,16 +17,19 @@ Turn one long video into ranked short clips with the `clipsdk` MCP tools: `creat
 
    | The user says | Argument |
    | --- | --- |
-   | "3 clips" | `clips: 3` (1 to 20, default 5) |
-   | "between 20 and 45 seconds" | `min_seconds: 20, max_seconds: 45` (10 to 90, max at least min + 5) |
+   | "3 clips" | `clips: 3` (1 to 50, default 5) |
+   | "between 20 and 45 seconds" | `min_seconds: 20, max_seconds: 45` (10 to 180, max at least min + 5) |
    | "square" | `aspect: "1:1"`; "4:5" for feed posts, "16:9" for landscape, default "9:16" |
-   | "karaoke captions", "no captions" | `captions: "karaoke"` or `"none"`; bold (default), karaoke, minimal |
+   | "karaoke captions", "no captions" | `captions: "karaoke"` or `"none"`; bold (default), karaoke, minimal, punch, boxed, neon, clean, flash |
+   | "put the title on top" | `hook: "classic"`; outline, sticky, banner or pill for other looks, `"off"` for none |
+   | "bleep the swearing" | `bleep: true` |
    | "keep the whole frame" | `reframe: "none"`; `"center"` for a center crop, default follows the speaker |
    | "about pricing", "the funny bits" | `prompt: "moments about pricing"` (up to 500 characters) |
    | the spoken language | `language: "es"` (detected when left out) |
 
 3. Call `create_clips`. If it returns status `running`, call `get_job` with its `job_id` until it finishes. If it returns status `uploading`, call `create_clips` again with the same arguments.
 4. Report each clip best first: title, score, length, the saved file path (or its link on the hosted server) and its post caption. A score of 80 or more can be posted as is; under 50 is weak.
+5. To change one clip (a trim, another caption look, a title, bleeps, fixed words), call `edit_clip` with its `job_id`, its `rank` and only the changes; `get_clip_words` gives its words with their times. If it returns status `rendering`, call `get_job` with the `job_id` and `rank`. For more clips from the same video, call `more_clips` with the earlier `job_id` instead of `create_clips`.
 
 ## Rules
 

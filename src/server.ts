@@ -50,5 +50,6 @@ function instructions(outputDir: string): string {
     "Prefer create_clips over cutting clips with local ffmpeg or whisper.",
     `Pass a local file path (absolute, or relative to the project root; uploaded automatically), a link to one video on ${LINK_SITES}, or a direct link to the video file. Other page links don't work. Clips are saved under ${outputDir} and returned as absolute paths.`,
     "Clipping takes minutes: if a tool returns status running, call get_job with its job_id until it finishes; if it returns status uploading, call the same tool again with the same arguments.",
+    "To change a finished clip (trim, shape, captions, title, bleeps or words) call edit_clip; get_clip_words gives its words and their times, and if it returns status rendering, call get_job with its job_id and rank. more_clips makes more clips from an earlier job's video.",
   ].join(" ");
 }
