@@ -7,6 +7,15 @@ import { VERSION } from "./version.js";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed";
 
+export type EditStatus = "idle" | "rendering" | "failed";
+
+export interface ClipEdit {
+  status: EditStatus;
+  revision: number;
+  edits_left: number | null;
+  error: { code: string; message: string } | null;
+}
+
 export interface Clip {
   rank: number;
   score: number | null;
@@ -21,6 +30,7 @@ export interface Clip {
   poster: string | null;
   srt: string | null;
   vtt: string | null;
+  edit: ClipEdit | null;
 }
 
 export interface ClipsResult {
@@ -43,17 +53,44 @@ export interface Job {
 }
 
 export interface ClipsRequest {
-  video_url: string;
+  video_url?: string;
+  from_job?: string;
   clips?: number;
   min_seconds?: number;
   max_seconds?: number;
   aspect?: string;
   reframe?: string;
   captions?: string | false;
+  hook?: false | { template: string };
+  bleep?: boolean;
   language?: string;
   prompt?: string;
   webhook_url?: string;
 }
+
+export interface ClipWord {
+  text: string;
+  start_s: number;
+  end_s: number;
+}
+
+export interface ClipWords {
+  segment_s: number;
+  words: ClipWord[];
+}
+
+export interface ClipEditRequest {
+  trim?: { start_s: number; end_s: number };
+  aspect?: string;
+  reframe?: string;
+  captions?: string | false | { preset?: string; keyword_color?: string | null; pop_in?: boolean };
+  hook?: false | { template?: string; text?: string };
+  bleep?: boolean;
+  words?: ClipWord[];
+}
+
+// What an edit answers: where the clip's edit stands, with the settings it renders with
+export type EditedClip = ClipEdit & Record<string, unknown>;
 
 export interface UploadTicket {
   upload_url: string;
@@ -118,7 +155,7 @@ export interface UploadFile {
   size: number;
 }
 
-export const MAX_CLIPS = 20;
+export const MAX_CLIPS = 50;
 
 const MAX_ATTEMPTS = 4;
 const MAX_REDIRECTS = 3;
@@ -136,9 +173,9 @@ const STILL_PROCESSING_MS = 75_000;
 // A PUT that would start this close to its URL's expiry asks for a new ticket instead
 const TICKET_MARGIN_MS = 60_000;
 
-// 20 clips of 90 s at 1080p stay well under 8 GiB, and none of clipsdk's JSON answers comes near 8 MiB.
+// 50 clips of 180 s at 1080p stay well under 32 GiB, and none of clipsdk's JSON answers comes near 8 MiB.
 // A transfer may go quiet for a minute, and a download gets as long as its size takes at 64 KiB/s on top of that
-const LIMITS: Limits = { outputBytes: 8 * 1024 ** 3, answerBytes: 8 * 1024 ** 2, idleMs: 60_000, bytesPerSecond: 64 * 1024 };
+const LIMITS: Limits = { outputBytes: 32 * 1024 ** 3, answerBytes: 8 * 1024 ** 2, idleMs: 60_000, bytesPerSecond: 64 * 1024 };
 
 interface Call {
   method: "GET" | "POST";
@@ -180,6 +217,21 @@ export class ClipSdk {
   async getJob(id: string, waitS: number, signal: AbortSignal): Promise<Job> {
     const path = `/v1/jobs/${encodeURIComponent(id)}`;
     return jobFrom(await this.#call({ method: "GET", path, query: { wait: waitS }, signal, timeoutMs: (waitS + 30) * 1000 }), path);
+  }
+
+  async getClipWords(jobId: string, rank: number, signal: AbortSignal): Promise<ClipWords> {
+    const path = `${clipPath(jobId, rank)}/words`;
+    return wordsFrom(await this.#call({ method: "GET", path, signal, timeoutMs: 60_000 }), path);
+  }
+
+  // An edit is only sent again when it never reached the API: a lost answer may still have started it, and a second one renders and counts again
+  async editClip(jobId: string, rank: number, edit: ClipEditRequest, signal: AbortSignal): Promise<EditedClip> {
+    const path = `${clipPath(jobId, rank)}/edit`;
+    const { data, requestId } = await this.#call({ method: "POST", path, json: edit, retryIf: unsent, signal, timeoutMs: 60_000 });
+    const clip = typeof data?.clip === "object" && data.clip !== null ? (data.clip as Body) : null;
+    const state = editOf(clip);
+    if (clip === null || state === null) throw badResponse("the answer has no clip edit", path, requestId);
+    return { ...clip, ...state };
   }
 
   async createUpload(filename: string, size: number, signal: AbortSignal): Promise<UploadTicket> {
@@ -455,6 +507,10 @@ function repeatable(error: unknown): boolean {
   return isNetworkFailure(error);
 }
 
+function unsent(error: unknown): boolean {
+  return !(error instanceof ApiError) && isNetworkFailure(error) && neverSent(error);
+}
+
 function stillProcessing(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && error.code === "IDEMPOTENCY_CONFLICT" && error.retryAfterS !== undefined;
 }
@@ -494,6 +550,33 @@ function isTicket(value: unknown): value is UploadTicket {
 const stringOr = (value: unknown): string => (typeof value === "string" ? value : "");
 const numberOr = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const linkOr = (value: unknown): string | null => (typeof value === "string" ? value : null);
+const clipPath = (jobId: string, rank: number): string => `/v1/jobs/${encodeURIComponent(jobId)}/clips/${rank}`;
+const EDIT_STATUSES = new Set<unknown>(["idle", "rendering", "failed"]);
+
+function editOf(value: unknown): ClipEdit | null {
+  const edit = typeof value === "object" && value !== null ? (value as Body) : null;
+  if (!EDIT_STATUSES.has(edit?.status)) return null;
+
+  const error = typeof edit?.error === "object" && edit.error !== null ? (edit.error as Body) : null;
+  return {
+    status: edit!.status as EditStatus,
+    revision: Number.isSafeInteger(edit!.revision) ? (edit!.revision as number) : 0,
+    edits_left: Number.isSafeInteger(edit!.edits_left) ? (edit!.edits_left as number) : null,
+    error: error && { code: stringOr(error.code) || "INTERNAL", message: stringOr(error.message) },
+  };
+}
+
+function wordsFrom({ data, requestId }: Answer, endpoint: string): ClipWords {
+  const words = data?.words;
+  if (typeof data?.segment_s !== "number" || !Array.isArray(words)) throw badResponse("the answer has no segment_s and words", endpoint, requestId);
+  return {
+    segment_s: data.segment_s,
+    words: words.map((raw: unknown): ClipWord => {
+      const word = (typeof raw === "object" && raw !== null ? raw : {}) as Body;
+      return { text: stringOr(word.text), start_s: numberOr(word.start_s) ?? 0, end_s: numberOr(word.end_s) ?? 0 };
+    }),
+  };
+}
 
 function jobFrom({ data, requestId }: Answer, endpoint: string): Job {
   const job = data?.job as Body | undefined;
@@ -527,6 +610,7 @@ function jobFrom({ data, requestId }: Answer, endpoint: string): Job {
       poster: linkOr(clip.poster),
       srt: linkOr(clip.srt),
       vtt: linkOr(clip.vtt),
+      edit: editOf(clip.edit),
     };
   });
   const source = typeof result.source === "object" && result.source !== null ? (result.source as ClipsResult["source"]) : null;

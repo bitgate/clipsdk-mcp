@@ -73,6 +73,7 @@ describe("output names", () => {
     poster: url(number, "poster.jpg"),
     srt: url(number, "captions.srt"),
     vtt: url(number, "captions.vtt"),
+    edit: null,
     ...links,
   });
 
@@ -95,6 +96,10 @@ describe("output names", () => {
 
   it("numbers clips by their place in the list, whatever rank the API gave them", () => {
     expect(plannedFiles([clip(7, "a", { poster: null, srt: null, vtt: null }), clip(7, "a", { poster: null, srt: null, vtt: null })]).map((file) => file.name)).toEqual(["01-a.mp4", "02-a.mp4"]);
+  });
+
+  it("numbers an edited clip saved on its own by its rank", () => {
+    expect(plannedFiles([clip(7, "a", { poster: null, srt: null, vtt: null })], 7).map(({ clip, name }) => [clip, name])).toEqual([[7, "07-a.mp4"]]);
   });
 
   it("turns a name from the API into one plain file name Windows can open", () => {

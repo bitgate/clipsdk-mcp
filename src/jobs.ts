@@ -1,15 +1,17 @@
 import { mkdir, open, realpath, rmdir } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { displayUrl, type Clip, type ClipSdk, type ClipsRequest, type Job } from "./api.js";
+import { displayUrl, type Clip, type ClipEditRequest, type ClipSdk, type ClipsRequest, type Job } from "./api.js";
 import type { Config } from "./config.js";
 import { elapsedSeconds, type FileKind, type SavedFile, type SavedJob, type ToolContext } from "./context.js";
 import { errorMessage, log } from "./log.js";
 import { discard, isDeviceName, isInside, placeIn, realDir } from "./paths.js";
-import { failedResult, fileError, jobAge, linksResult, runningResult, savedResult } from "./results.js";
+import { editedResult, editFailedResult, editRenderingResult, failedResult, fileError, jobAge, linksResult, runningResult, savedResult, textResult, ToolError } from "./results.js";
 import { resolvePath, type Workspace } from "./workspace.js";
 
 const POLL_WAIT_S = 10;
+const EDIT_POLL_MS = 3000;
 const PARALLEL_DOWNLOADS = 4;
 const MAX_NAME = 64;
 const CAPTIONS = "captions";
@@ -50,6 +52,48 @@ export class JobRunner {
     return this.#follow(job, save, ctx);
   }
 
+  stemFor(jobId: string): string | undefined {
+    return this.#tracked.get(jobId)?.stem;
+  }
+
+  async words(jobId: string, rank: number, ctx: ToolContext): Promise<CallToolResult> {
+    const { segment_s, words } = await this.api.getClipWords(jobId, rank, ctx.signal);
+    return textResult(`Clip ${rank} has ${words.length} words over its ${segment_s} s. Times are seconds from the clip's original start.`, { job_id: jobId, rank, segment_s, words });
+  }
+
+  async edit(jobId: string, rank: number, edit: ClipEditRequest, save: boolean, ctx: ToolContext): Promise<CallToolResult> {
+    const started = await this.api.editClip(jobId, rank, edit, ctx.signal);
+    log(`clip ${rank} of job ${jobId}: edit ${started.revision + 1} started`);
+
+    // The job's files change once the edit lands, so the next get_job of the whole job reads it again
+    const tracked = this.#tracked.get(jobId);
+    if (tracked) {
+      tracked.job = undefined;
+      tracked.save = undefined;
+    }
+    return this.resumeEdit(jobId, rank, save, ctx);
+  }
+
+  // A job doesn't wait on its clips' edits, so we ask again every few seconds until the clip's edit lands or fails
+  async resumeEdit(jobId: string, rank: number, save: boolean, ctx: ToolContext): Promise<CallToolResult> {
+    const deadline = ctx.startedAt + this.config.waitSeconds * 1000;
+    for (;;) {
+      const job = await this.api.getJob(jobId, 0, ctx.signal);
+      if (job.status === "failed") return failedResult(job);
+      if (job.status !== "succeeded") return runningResult(job, ctx);
+
+      const clip = job.result?.clips.find((entry) => entry.rank === rank);
+      if (!clip) throw new ToolError(`Job ${jobId} has no clip ranked ${rank}.`);
+      if (clip.edit?.status === "failed") return editFailedResult(job, clip);
+      if (clip.edit?.status !== "rendering") return save ? editedResult(job, clip, await this.#saveClip(job, clip, ctx), ctx) : editedResult(job, clip, undefined, ctx);
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return editRenderingResult(job, clip, ctx);
+      ctx.progress(`clip ${rank} edit rendering, ${Math.round(elapsedSeconds(ctx))} s`);
+      await delay(Math.min(EDIT_POLL_MS, remainingMs), undefined, { signal: ctx.signal });
+    }
+  }
+
   async resume(jobId: string, save: boolean, ctx: ToolContext): Promise<CallToolResult> {
     const tracked = this.#tracked.get(jobId);
     if (tracked?.job && !save) return linksResult(tracked.job, ctx);
@@ -86,7 +130,7 @@ export class JobRunner {
   // One that threw or saved nothing is dropped, so the next call tries again
   #startSave(job: Job, tracked: Tracked, ctx: ToolContext): SharedSave {
     const stop = new AbortController();
-    const saved = this.#save(job, tracked.stem ?? `clips-${job.id.slice(-6)}`, { ...ctx, signal: stop.signal }).then(
+    const saved = this.#save(job.result?.clips ?? [], 1, tracked.stem ?? `clips-${job.id.slice(-6)}`, { ...ctx, signal: stop.signal }).then(
       (result) => {
         if (!result.files.some((file) => file.path)) tracked.save = undefined;
         return result;
@@ -99,14 +143,20 @@ export class JobRunner {
     return { saved, stop, waiting: 0 };
   }
 
+  // Each version of an edited clip gets a folder of its own too, like talk-clip2-v1
+  #saveClip(job: Job, clip: Clip, ctx: ToolContext): Promise<SavedJob> {
+    const stem = this.#tracked.get(job.id)?.stem ?? `clips-${job.id.slice(-6)}`;
+    return this.#save([clip], clip.rank, `${stem}-clip${clip.rank}-v${clip.edit?.revision ?? 0}`, ctx);
+  }
+
   // Each job gets a folder of its own, named after its video, so nothing already on disk is ever overwritten
-  async #save(job: Job, stem: string, ctx: ToolContext): Promise<SavedJob> {
-    const planned = plannedFiles(job.result?.clips ?? []);
+  async #save(clips: Clip[], first: number, stem: string, ctx: ToolContext): Promise<SavedJob> {
+    const planned = plannedFiles(clips, first);
     if (planned.length === 0) return { files: [] };
 
     const base = await this.workspace.baseDir();
     const dir = resolvePath(this.config.outputDir, base);
-    ctx.progress(`saving ${job.result?.clips.length} clip(s) to ${dir}`);
+    ctx.progress(`saving ${clips.length} clip(s) to ${dir}`);
 
     let folder: string;
     try {
@@ -142,15 +192,16 @@ export class JobRunner {
 }
 
 // 01-the-title.mp4 and .jpg side by side, best first; subtitles go in captions/ so players don't auto-load them on top of the burned-in captions
-export function plannedFiles(clips: Clip[]): PlannedFile[] {
+export function plannedFiles(clips: Clip[], first = 1): PlannedFile[] {
   return clips.flatMap((clip, index) => {
-    const stem = `${String(index + 1).padStart(2, "0")}-${slugify(clip.title) || "clip"}`;
+    const number = first + index;
+    const stem = `${String(number).padStart(2, "0")}-${slugify(clip.title) || "clip"}`;
     return (Object.keys(EXTENSIONS) as FileKind[]).flatMap((kind) => {
       const url = clip[kind];
       if (url === null) return [];
 
       const name = `${stem}${EXTENSIONS[kind]}`;
-      return [{ clip: index + 1, kind, url, name: kind === "srt" || kind === "vtt" ? path.join(CAPTIONS, name) : name }];
+      return [{ clip: number, kind, url, name: kind === "srt" || kind === "vtt" ? path.join(CAPTIONS, name) : name }];
     });
   });
 }

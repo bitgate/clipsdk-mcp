@@ -92,9 +92,12 @@ gemini mcp add --transport http --header "Authorization: Bearer csdk_live_xxx" c
 
 | Tool | What it does |
 | --- | --- |
-| `create_clips` | Turns a long video into 1-20 short clips and returns their links. Takes `video_url`, a link to one video on a site ClipSDK fetches (YouTube, TikTok, Twitch and more), a direct link to the file or the `video_url` from `create_upload`, the same `clips`, `min_seconds`, `max_seconds`, `aspect`, `reframe`, `captions`, `language`, `prompt` and `webhook_url` as the local tool, plus `wait_s` (0-60 s, default 50) and `idempotency_key`. |
+| `create_clips` | Turns a long video into 1-50 short clips and returns their links. Takes `video_url`, a link to one video on a site ClipSDK fetches (YouTube, TikTok, Twitch and more), a direct link to the file or the `video_url` from `create_upload`, the same `clips`, `min_seconds`, `max_seconds`, `aspect`, `reframe`, `captions`, `hook`, `bleep`, `language`, `prompt` and `webhook_url` as the local tool, plus `wait_s` (0-60 s, default 50) and `idempotency_key`. |
 | `get_job` | Waits on a job by `job_id` (and `wait_s`) and returns its clips, or why it failed. |
 | `create_upload` | Takes the file's name or local path as `filename` and its exact `size` in bytes, and returns a `video_url` plus the `curl` command that uploads the file straight to storage. A path with characters a shell could misread comes back as `YOUR_FILE` in that command, for the agent to fill in. |
+| `more_clips` | Makes more clips from an earlier job's video by `job_id`, skipping the moments that job already clipped. Takes `create_clips`' options except `video_url`. |
+| `get_clip_words` | Returns one clip's words with their times, by `job_id` and `rank`, to pick a trim or fix caption words. |
+| `edit_clip` | Renders one clip again by `job_id` and `rank`, with the same changes as the local tool. `get_job` shows when the edit lands. |
 
 Clip links work for 7 days and need no key. Same pricing and limits as the local server.
 
@@ -177,27 +180,49 @@ Then ask for clips, or type `/clipsdk ./episode-42.mp4`. Put it in `.claude/skil
 
 | Tool | What it does |
 | --- | --- |
-| `create_clips` | Turns a long video into 1-20 short clips and saves them. Waits up to `CLIPSDK_WAIT_S` seconds, then hands back a `job_id`. |
-| `get_job` | Keeps waiting on a job that outlived the tool call and saves its clips when it's done. Also explains why a job failed. |
+| `create_clips` | Turns a long video into 1-50 short clips and saves them. Waits up to `CLIPSDK_WAIT_S` seconds, then hands back a `job_id`. |
+| `get_job` | Keeps waiting on a job that outlived the tool call and saves its clips when it's done. With `rank`, waits for that clip's edit and saves just that clip. Also explains why a job failed. |
 | `upload_file` | Uploads a local video and returns a `video_url` valid for 7 days. Rarely needed: `create_clips` uploads local paths itself. |
+| `more_clips` | Makes more clips from an earlier job's video, skipping the moments that job already clipped, and saves them like `create_clips`. Nothing gets uploaded again. |
+| `get_clip_words` | Returns one clip's words with their times, to pick a trim or fix caption words. |
+| `edit_clip` | Renders one clip again with your changes and saves the new version in a folder of its own, like `episode-42-clip2-v1/`. |
 
 `create_clips` takes:
 
 | Parameter | Values | Default |
 | --- | --- | --- |
 | `video` | Required. A local file path, a link to one video on a site ClipSDK fetches, a direct http(s) link to the file, or a `video_url` from `upload_file`. | |
-| `clips` | 1-20. Fewer come back when the video has fewer good moments. | `5` |
-| `min_seconds` | Shortest clip, 10-85 s. | `20` |
-| `max_seconds` | Longest clip, 15-90 s, at least `min_seconds` + 5. | `60` |
+| `clips` | 1-50. Fewer come back when the video has fewer good moments. | `5` |
+| `min_seconds` | Shortest clip, 10-175 s. | `20` |
+| `max_seconds` | Longest clip, 15-180 s, at least `min_seconds` + 5. | `60` |
 | `aspect` | `9:16` (1080x1920), `1:1` (1080x1080), `4:5` (1080x1350) or `16:9` (1920x1080). | `9:16` |
 | `reframe` | `auto` follows the speaker, `center` crops the middle, `none` shows the whole frame over a blurred copy. | `auto` |
-| `captions` | Burned-in style: `bold`, `karaoke`, `minimal` or `none`. srt and vtt come back either way. | `bold` |
+| `captions` | Burned-in style: `bold`, `karaoke`, `minimal`, `punch`, `boxed`, `neon`, `clean`, `flash` or `none`. srt and vtt come back either way. | `bold` |
+| `hook` | Each clip's title burned in over its opening seconds, as `classic`, `outline`, `sticky`, `banner` or `pill`, or `off`. | |
+| `bleep` | `true` bleeps swear words in the audio and stars them out in the captions. | `false` |
 | `language` | Spoken language as an ISO 639-1 code like `en`. | detected |
 | `prompt` | What to look for, up to 500 characters, like `moments about pricing`. | |
 | `webhook_url` | https URL that gets a POST with the finished job, signed with the `Clipsdk-Signature` header. | |
 | `save` | `false` returns the clip links (valid 7 days, no key needed) instead of downloading them. | `true` |
 
-`get_job` takes `job_id` and `save`. `upload_file` takes `path`.
+`get_job` takes `job_id`, `rank` and `save`. `more_clips` takes `job_id` and `create_clips`' options except `video`. `get_clip_words` takes `job_id` and `rank`. `upload_file` takes `path`.
+
+`edit_clip` takes `job_id`, `rank` and `save`, plus only what should change:
+
+| Parameter | Values |
+| --- | --- |
+| `trim` | `{ "start_s": 2, "end_s": 20 }`, in seconds from the clip's original start, at least 3 s. A later trim can bring back what an earlier one cut. |
+| `aspect` | `9:16`, `1:1`, `4:5` or `16:9`. |
+| `reframe` | `auto`, `center` or `none`. |
+| `captions` | A caption style from `create_clips`, or `none`. |
+| `keyword_color` | Color of the captions' key words, like `#FACC15`, or `null` for none. |
+| `pop_in` | `true` pops each caption word in as it's spoken. |
+| `hook` | The title's look, or `off`. |
+| `hook_text` | The title's words. |
+| `bleep` | `true` bleeps swear words, `false` brings them back. |
+| `words` | All of the clip's caption words with their times, as `get_clip_words` gives them, with the text fixed. |
+
+An edit renders in about 2x the clip's length. One that outlasts `CLIPSDK_WAIT_S` comes back with its `job_id` and `rank` for `get_job`. Up to 20 edits per clip and 100 a day per account.
 
 Each job gets a folder of its own, with the clips numbered best first:
 
@@ -239,7 +264,7 @@ A link is one video on YouTube, TikTok, Twitch, Kick, X, Facebook, Loom, Zoom, G
 
 A local file is only uploaded when it starts like an MP4, MOV, WebM or MKV video. Hidden files and folders, meaning names that start with a dot (`.env`, `~/.ssh`), and paths on another machine (`\\server\share`) are refused.
 
-Up to 8 GiB of clips are saved per job. A download that sends nothing for 60 s, or runs slower than about 64 KiB/s, stops; the clip stays on ClipSDK and its link is in the result. Clips are only downloaded from the API's own `/f/` links, and never saved through a link inside the project or the output folder. Node can't open or rename relative to a folder handle, so another program running as you could still swap a folder for a link between the last check and the final rename.
+Up to 32 GiB of clips are saved per job. A download that sends nothing for 60 s, or runs slower than about 64 KiB/s, stops; the clip stays on ClipSDK and its link is in the result. Clips are only downloaded from the API's own `/f/` links, and never saved through a link inside the project or the output folder. Node can't open or rename relative to a folder handle, so another program running as you could still swap a folder for a link between the last check and the final rename.
 
 ## Development
 

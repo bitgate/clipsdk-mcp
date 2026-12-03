@@ -7,10 +7,17 @@ export const GOOD_KEY = "csdk_live_0123456789abcdefghijABCDEFGHIJkl";
 type Body = Record<string, unknown>;
 type JobStatus = "running" | "succeeded" | "failed";
 
+interface FakeEdit {
+  status: "rendering" | "idle" | "failed";
+  revision: number;
+  rendering: number;
+}
+
 interface FakeJob {
   id: string;
   body: Body;
   polls: number;
+  edits: Map<number, FakeEdit>;
 }
 
 interface Ticket {
@@ -29,6 +36,9 @@ export interface Scenario {
   finished?: Body;
   failPuts?: number;
   holdPuts?: Promise<void>;
+  editPolls?: number;
+  editError?: { status: number; body: Body; headers?: Record<string, string> };
+  failEdit?: { code: string; message: string };
   onFile?: (pathname: string, res: ServerResponse) => Promise<boolean | void> | boolean | void;
 }
 
@@ -40,6 +50,7 @@ export interface FakeApi {
   uploads: { filename: string; size: number; bytes: number; authorization?: string }[];
   droppedPuts: number;
   created: { body: Body; key?: string }[];
+  edits: { job: string; rank: number; body: Body }[];
   downloads: { path: string; query: string; authorization?: string }[];
   close(): Promise<void>;
 }
@@ -61,6 +72,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     uploads: [],
     droppedPuts: 0,
     created: [],
+    edits: [],
     downloads: [],
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
@@ -126,11 +138,34 @@ export async function startFakeApi(): Promise<FakeApi> {
       const replayed = key === undefined ? undefined : byKey.get(key);
       if (replayed) return send(res, 202, { job: view(replayed, "running") });
 
-      const job: FakeJob = { id: `job_${token(20)}`, body: JSON.parse(body.toString("utf8")) as Body, polls: 0 };
+      const job: FakeJob = { id: `job_${token(20)}`, body: JSON.parse(body.toString("utf8")) as Body, polls: 0, edits: new Map() };
       jobs.set(job.id, job);
       if (key !== undefined) byKey.set(key, job);
       api.created.push({ body: job.body, key });
       return send(res, 202, { job: view(job, "running") });
+    }
+
+    // A clip's words and edits: an edit renders for editPolls reads of the job, then lands with new links
+    const clipRoute = /^\/v1\/jobs\/(job_[a-z0-9]{20})\/clips\/(\d+)\/(words|edit)$/.exec(url.pathname);
+    if (clipRoute) {
+      const target = jobs.get(clipRoute[1]!);
+      const rank = Number(clipRoute[2]);
+      if (!target || rank < 1 || rank > (api.scenario.clips ?? 2)) return send(res, 404, { error: { code: "NOT_FOUND", message: target ? "unknown clip" : "unknown job" } });
+      if (clipRoute[3] === "words" && req.method === "GET") {
+        return send(res, 200, { segment_s: 30, words: [{ text: "so", start_s: 0.2, end_s: 0.4 }, { text: "pricing", start_s: 0.5, end_s: 1.1 }] });
+      }
+      if (clipRoute[3] === "edit" && req.method === "POST") {
+        const { editError } = api.scenario;
+        if (editError) return send(res, editError.status, editError.body, editError.headers);
+
+        const current = target.edits.get(rank);
+        if (current?.status === "rendering") return send(res, 409, { error: { code: "EDIT_IN_PROGRESS", message: "this clip is already being edited" } });
+        const edit = JSON.parse(body.toString("utf8")) as Body;
+        const revision = current?.revision ?? 0;
+        api.edits.push({ job: target.id, rank, body: edit });
+        target.edits.set(rank, { status: "rendering", revision, rendering: api.scenario.editPolls ?? 0 });
+        return send(res, 202, { clip: { status: "rendering", error: null, revision, edits_left: 19 - revision, segment_s: 30, ...edit } });
+      }
     }
 
     const job = jobs.get(/^\/v1\/jobs\/(job_[a-z0-9]{20})$/.exec(url.pathname)?.[1] ?? "");
@@ -142,6 +177,13 @@ export async function startFakeApi(): Promise<FakeApi> {
 
       job.polls += 1;
       if (job.polls < api.scenario.pollsUntilDone) return send(res, 202, { job: view(job, "running") });
+      for (const edit of job.edits.values()) {
+        if (edit.rendering > 0) edit.rendering -= 1;
+        else if (edit.status === "rendering") {
+          edit.status = api.scenario.failEdit ? "failed" : "idle";
+          if (edit.status === "idle") edit.revision += 1;
+        }
+      }
       return send(res, 200, { job: view(job, api.scenario.failJob ? "failed" : "succeeded") });
     }
 
@@ -170,7 +212,8 @@ export async function startFakeApi(): Promise<FakeApi> {
   function clipsFor(job: FakeJob): Body[] {
     const count = api.scenario.clips ?? 2;
     return Array.from({ length: count }, (_, index) => {
-      const file = (name: string) => `${api.baseUrl}/f/out/${job.id}/${index}/${name}?s=sig${index}`;
+      const edit = job.edits.get(index + 1);
+      const file = (name: string) => `${api.baseUrl}/f/out/${job.id}/${index}/${edit?.revision ? `r${edit.revision}/` : ""}${name}?s=sig${index}`;
       if (api.scenario.clip) return api.scenario.clip(index, file);
       return {
         rank: index + 1,
@@ -186,6 +229,9 @@ export async function startFakeApi(): Promise<FakeApi> {
         poster: file("poster.jpg"),
         srt: file("captions.srt"),
         vtt: file("captions.vtt"),
+        ...(edit && {
+          edit: { status: edit.status, revision: edit.revision, edits_left: 20 - edit.revision, error: edit.status === "failed" ? (api.scenario.failEdit ?? null) : null },
+        }),
       };
     });
   }
